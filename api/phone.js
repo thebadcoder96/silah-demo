@@ -16,7 +16,7 @@
 import AGENTS from "../lib/agents.js";
 import { addCall, getLive, listCalls, setLive } from "../lib/store.js";
 import { cleanCall } from "./queue.js";
-import { bucketOf, mayDial } from "../lib/visit.js";
+import { bucketOf, mayDial, tellGateway } from "../lib/visit.js";
 import { TRIAGE } from "../data/triage.js";
 import { CAMPAIGN } from "../data/campaign.js";
 
@@ -37,12 +37,15 @@ async function eleven(path, body) {
 
 const lines = (full) => (full.transcript || []).filter((t) => t.message).map((t) => ({ who: t.role === "user" ? "customer" : "agent", text: t.message }));
 
-/** Save a finished call to the queue unless it is already there. Returns its reference, or "". */
-async function saveOnce(conversationId, record, bucket = "shared") {
+/** Save a finished call to the queue unless it is already there. Returns its reference, or "". `seen.fresh` is set when it was saved just now. */
+async function saveOnce(conversationId, record, bucket = "shared", seen = {}) {
   const found = (await listCalls()).find((c) => c.conversationId === conversationId);
   if (found) return found.id;
   const cleaned = cleanCall({ ...record, conversationId });
-  return cleaned.ok ? (await addCall({ ...cleaned.call, bucket })).id : "";
+  const id = cleaned.ok ? (await addCall({ ...cleaned.call, bucket })).id : "";
+  // A call that could not be saved (nobody spoke) is still reported as over, each time it is looked at.
+  seen.fresh = true;
+  return id;
 }
 
 // English lines now carry Arabic greetings, so a line is Arabic only when most of its letters are.
@@ -69,7 +72,7 @@ async function tool(name, p) {
 
 // ---------- the triage number ----------
 
-async function triageLine() {
+async function triageLine(req) {
   const out = { number: AGENTS.phone?.number || "", board: null, call: null };
   const board = await getLive("triage");
   if (board && Date.now() - board.at < RECENT_SECS * 1000) out.board = board;
@@ -88,11 +91,14 @@ async function triageLine() {
   out.call = { id: latest.conversation_id, live, started: latest.start_time_unix_secs, seconds: full.metadata?.call_duration_secs || 0, messages: transcript, ref: "" };
   if (full.status === "done" && transcript.length >= 2) {
     const b = out.board || {};
+    const seen = {};
     out.call.ref = await saveOnce(latest.conversation_id, {
       source: "Triage", handledBy: "AI", client: TRIAGE.client, scenario: "Main line triage (phone)", customer: b.caller || "", language: mostlyArabic(transcript[1]?.text) ? "ar" : "en",
       outcome: "answered", disposition: b.transferred ? `Transferred to the ${TRIAGE.desks[b.transferred].name}` : "Answered by the AI agent",
       summary: b.summary || full.analysis?.transcript_summary || b.need || "", durationSecs: out.call.seconds, transcript,
-    });
+    }, undefined, seen);
+    // If this was a "Call my phone" from a share link, its page learns how long the call was.
+    if (seen.fresh) await tellGateway(req, { conversationId: latest.conversation_id, end: true, seconds: out.call.seconds, outcome: "answered" });
   }
   return out;
 }
@@ -119,8 +125,8 @@ const APPOINTMENT = {
   en: { day: "Sunday at ten in the morning", centre: "the Isa Town centre" },
 };
 
-async function dial(body, allowed) {
-  if (body.line === "triage") return dialTriage(body, allowed);
+async function dial(body, allowed, placed) {
+  if (body.line === "triage") return dialTriage(body, allowed, placed);
   const { n: to, reason } = phoneNumber(body.to);
   if (!to) return [422, { ok: false, reason }];
   const language = body.language === "en" ? "en" : "ar";
@@ -131,7 +137,7 @@ async function dial(body, allowed) {
   // Arabic addresses a man and a woman differently, so the agent has to know which.
   if (!["male", "female"].includes(body.gender)) return [422, { ok: false, reason: "Choose male or female, so the agent addresses the person correctly." }];
   const gender = body.gender;
-  const may = await allowed();
+  const may = await allowed({ part: "campaign", details: { "Number called": to, "Asked for": name, "Addressed as": gender === "female" ? "Female" : "Male", Language: language === "en" ? "English" : "Arabic" } });
   if (!may.ok) return [403, { ok: false, reason: may.reason }];
   const made = await eleven("/v1/convai/twilio/outbound-call", {
     agent_id: agent,
@@ -140,12 +146,13 @@ async function dial(body, allowed) {
     conversation_initiation_client_data: { dynamic_variables: { name, gender, appointment: APPOINTMENT[language].day, centre: APPOINTMENT[language].centre } },
   });
   if (!made.conversation_id) return [502, { ok: false, reason: made.message || "The call could not be placed." }];
+  await placed(may.ref, made.conversation_id);
   return [201, { ok: true, id: made.conversation_id }];
 }
 
 // ---------- the triage agent rings a phone, and its transfer rings the desk number ----------
 
-async function dialTriage(body, allowed) {
+async function dialTriage(body, allowed, placed) {
   const you = phoneNumber(body.to);
   if (!you.n) return [422, { ok: false, reason: you.reason }];
   let desk = "";
@@ -158,7 +165,7 @@ async function dialTriage(body, allowed) {
   // Without a desk number the transfer is shown on the page, as on the main line.
   const agent = desk ? AGENTS.triageDeskAgentId : AGENTS.triagePhoneAgentId;
   if (!KEY() || !agent || !AGENTS.phone?.id) return [503, { ok: false, reason: !KEY() ? "The server has no ElevenLabs key yet." : "No phone number is connected yet." }];
-  const may = await allowed();
+  const may = await allowed({ part: "triage", details: { "Number called": you.n, ...(desk ? { "Desk phone": desk } : {}) } });
   if (!may.ok) return [403, { ok: false, reason: may.reason }];
   const made = await eleven("/v1/convai/twilio/outbound-call", {
     agent_id: agent,
@@ -167,10 +174,11 @@ async function dialTriage(body, allowed) {
     conversation_initiation_client_data: { dynamic_variables: desk ? { desk_number: desk } : {} },
   });
   if (!made.conversation_id) return [502, { ok: false, reason: made.message || "The call could not be placed." }];
+  await placed(may.ref, made.conversation_id);
   return [201, { ok: true, id: made.conversation_id, desk: Boolean(desk) }];
 }
 
-async function outbound(id, bucket) {
+async function outbound(id, bucket, req) {
   const full = await eleven(`/v1/convai/conversations/${encodeURIComponent(id)}`);
   if (!Object.values(AGENTS.campaignAgentIds || {}).includes(full.agent_id)) return [404, { ok: false, reason: "no such call" }];
   const transcript = lines(full);
@@ -178,11 +186,13 @@ async function outbound(id, bucket) {
   if (full.status === "done" || full.status === "failed") {
     const answered = transcript.some((t) => t.who === "customer");
     const vars = full.conversation_initiation_client_data?.dynamic_variables || {};
+    const seen = {};
     call.ref = await saveOnce(id, {
       source: "Campaign", simulated: false, handledBy: "AI", client: CAMPAIGN.client, scenario: `${CAMPAIGN.name} (live call)`, customer: vars.name || "",
       language: mostlyArabic(transcript.find((t) => t.who !== "agent")?.text || transcript[0]?.text) ? "ar" : "en", outcome: full.status === "failed" ? "failed" : answered ? "answered" : "no_answer",
       disposition: answered ? "Live call" : "Not answered", summary: call.summary || (answered ? "" : "The call was not answered."), durationSecs: call.seconds, transcript,
-    }, bucket);
+    }, bucket, seen);
+    if (seen.fresh) await tellGateway(req, { conversationId: id, end: true, seconds: call.seconds, outcome: full.status === "failed" ? "failed" : answered ? "answered" : "no_answer" });
   }
   return [200, { ok: true, call }];
 }
@@ -202,15 +212,15 @@ export default async function handler(req, res) {
     if (req.method === "POST" && query.tool) return res.status(200).json(await tool(query.tool, body));
     if (req.method === "POST") {
       // The gateway is asked only once the request is one we would dial, so a mistyped number does not use up a call.
-      const [code, out] = await dial(body, () => mayDial(req));
+      const [code, out] = await dial(body, (info) => mayDial(req, info), (ref, conversationId) => (ref ? tellGateway(req, { ref, conversationId }) : undefined));
       return res.status(code).json(out);
     }
     if (req.method !== "GET") return res.status(405).json({ error: "method not allowed" });
     if (query.id) {
-      const [code, out] = await outbound(query.id, bucketOf(req));
+      const [code, out] = await outbound(query.id, bucketOf(req), req);
       return res.status(code).json(out);
     }
-    return res.status(200).json(await triageLine());
+    return res.status(200).json(await triageLine(req));
   } catch (err) {
     console.error(err);
     return res.status(502).json({ ok: false, error: "The phone service did not answer.", number: AGENTS.phone?.number || "" });
